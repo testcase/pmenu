@@ -18,12 +18,8 @@ Requires CMake 3.21+, the git submodules (`git submodule update --init --recursi
 - **Windows**: Visual Studio 2022 — `cmake --preset windows && cmake --build --preset windows-release`
   (builds an x64 external)
 
-The built external lands in `externals/`. Run the headless unit test with
+The built external is in `externals/`. Run the headless unit test with
 `ctest --test-dir build -C Release`.
-
-Pushing a `v*` tag builds both platforms on GitHub Actions and attaches the
-zipped packages to a GitHub release; manual workflow runs upload build
-artifacts.
 
 ### Details
 Displays a pop-up menu. Selections will be output the first outlet and optional data can be attached to each entry.
