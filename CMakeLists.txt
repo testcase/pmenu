@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.19)
-project(Min-DevKit)
+project(pmenu)
 
 enable_testing()
 
@@ -26,14 +26,30 @@ if (APPLE)
 endif()
 
 
+# Package version and metadata: max-package.cmake only reads these from
+# package-info.json when a package-info.json.in template exists. This
+# repo keeps a static package-info.json instead (the release workflows
+# stamp the version into it from the pushed v* tag), so supply the
+# values here from the single source of truth. Without PACKAGE_VERSION
+# the Windows verinfo generation in max-package.cmake would see an
+# empty version.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/package-info.json" PKGINFOFILE)
+string(JSON PACKAGE_VERSION ERROR_VARIABLE PKG_ERROR GET ${PKGINFOFILE} "version")
+if (PACKAGE_VERSION MATCHES "-NOTFOUND")
+    set(PACKAGE_VERSION "0.0.0")
+endif ()
+string(JSON PKG_EXTRA_STR ERROR_VARIABLE PKG_ERROR GET ${PKGINFOFILE} "package_extra")
+string(JSON AUTHOR_DOMAIN ERROR_VARIABLE PKG_ERROR GET ${PKG_EXTRA_STR} "reverse_domain")
+if (AUTHOR_DOMAIN MATCHES "-NOTFOUND")
+    set(AUTHOR_DOMAIN "org.tenuous")
+endif ()
+string(JSON COPYRIGHT_STRING ERROR_VARIABLE PKG_ERROR GET ${PKG_EXTRA_STR} "copyright")
+if (COPYRIGHT_STRING MATCHES "-NOTFOUND")
+    set(COPYRIGHT_STRING "Copyright (c) 2026 Todd Ingalls")
+endif ()
+
 # Misc setup and subroutines
 include(${CMAKE_CURRENT_SOURCE_DIR}/source/min-api/script/min-package.cmake)
-
-
-# Add the Lib, if it exists
-if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/source/min-lib/CMakeLists.txt")
-    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/source/min-lib)
-endif ()
 
 
 # Generate a project for every folder in the "source/projects" folder
@@ -45,5 +61,11 @@ foreach (project_dir ${PROJECT_DIRS})
     endif ()
 endforeach ()
 
-# Comment the line below if you want automatic cmake regneration enabled
+# Keep the deployment target modern even though min-pretarget.cmake
+# force-sets 10.11 in each project subdirectory.
+if (APPLE)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Minimum OS X deployment version" FORCE)
+endif ()
+
+# Comment the line below if you want automatic cmake regeneration enabled
 set(CMAKE_SUPPRESS_REGENERATION true)

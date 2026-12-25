@@ -1,0 +1,70 @@
+name: build (windows)
+
+# Tag pushes of the form v1.0.0 build a release: the version is taken
+# from the tag, stamped into package-info.json, and the zipped package
+# is attached (together with the macOS build) to a GitHub release with
+# the same name. Manual runs only build and upload an artifact.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build_windows:
+    name: build windows external (x64)
+    # windows-latest now ships Visual Studio 2025 only; the preset's
+    # generator is "Visual Studio 17 2022", so pin the image that has it
+    permissions:
+      contents: write    # create the release and upload zips
+    runs-on: windows-2022
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: configure
+      run: cmake --preset windows
+
+    - name: build
+      run: cmake --build --preset windows-release
+
+    - name: test
+      run: ctest --test-dir build -C Release --output-on-failure
+
+    - name: stamp version from tag
+      if: startsWith(github.ref, 'refs/tags/')
+      shell: pwsh
+      run: |
+        $version = "${env:GITHUB_REF_NAME}".TrimStart('v')
+        (Get-Content package-info.json) `
+          -replace '"version"\s*:\s*"[^"]*"', ('"version" : "' + $version + '"') |
+          Set-Content package-info.json
+
+    - name: zip package
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Name pmenu | Out-Null
+        $items = "docs", "externals", "help", "misc", "LICENSE", "README.md",
+                 "package-info.json"
+        foreach ($item in $items) {
+          Move-Item -Path $item -Destination pmenu
+        }
+        Compress-Archive -Path pmenu -DestinationPath pmenu_windows.zip
+
+    - name: upload artifact (manual runs)
+      if: github.event_name == 'workflow_dispatch'
+      uses: actions/upload-artifact@v4
+      with:
+        name: pmenu-windows
+        path: pmenu_windows.zip
+
+    - name: create release
+      if: startsWith(github.ref, 'refs/tags/')
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ github.ref_name }}
+        files: pmenu_windows.zip
+        token: ${{ secrets.GITHUB_TOKEN }}

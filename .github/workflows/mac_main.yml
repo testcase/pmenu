@@ -1,0 +1,67 @@
+name: build (macos)
+
+# Tag pushes of the form v1.0.0 build a release: the version is taken
+# from the tag, stamped into package-info.json, and the zipped package
+# is attached to a GitHub release with the same name. Manual runs only
+# build and upload an artifact.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build_macos:
+    name: build macos external (universal)
+    permissions:
+      contents: write    # create the release and upload zips
+    runs-on: macos-latest
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: configure
+      run: cmake --preset macos
+
+    - name: build
+      run: cmake --build --preset macos-release
+
+    - name: test
+      run: ctest --test-dir build -C Release --output-on-failure
+
+    - name: stamp version from tag
+      if: startsWith(github.ref, 'refs/tags/')
+      run: |
+        VERSION=${GITHUB_REF_NAME#v}
+        jq --arg v "$VERSION" '.version=$v' package-info.json > package-info.tmp
+        mv package-info.tmp package-info.json
+
+    - name: zip package
+      run: |
+        mkdir pmenu
+        mv ./docs ./pmenu
+        mv ./externals ./pmenu
+        mv ./help ./pmenu
+        mv ./misc ./pmenu
+        mv ./LICENSE ./pmenu
+        mv ./README.md ./pmenu
+        mv ./package-info.json ./pmenu
+        zip -r pmenu_mac.zip pmenu
+
+    - name: upload artifact (manual runs)
+      if: github.event_name == 'workflow_dispatch'
+      uses: actions/upload-artifact@v4
+      with:
+        name: pmenu-macos
+        path: pmenu_mac.zip
+
+    - name: create release
+      if: startsWith(github.ref, 'refs/tags/')
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ github.ref_name }}
+        files: pmenu_mac.zip
+        token: ${{ secrets.GITHUB_TOKEN }}

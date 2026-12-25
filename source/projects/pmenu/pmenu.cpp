@@ -1,671 +1,588 @@
 /// @file
-///	@ingroup 	minexamples
-///	@copyright	Copyright 2018 The Min-DevKit Authors. All rights reserved.
-///	@license	Use of this source code is governed by the MIT License found in the License.md file.
+///	@ingroup 	pmenu
+///	@copyright	Copyright 2026 Todd Ingalls. All rights reserved.
+///	@license	Use of this source code is governed by the MIT License found in the LICENSE file.
 
 /**
-@file pmenu
-@author todd ingalls  - testcase@asu.edu
+	@file pmenu
+	@author todd ingalls - testcase@asu.edu
 
+	Ported to the min-api from the original Max-SDK implementation.
+	The object is a dictionary-driven pop-up menu. Contents live in a
+	dictionary with a "name" key and a "contents" key holding an array.
+	Array entries may be strings (menu items), dictionaries with "name"
+	and "contents" keys (submenus), or dictionaries with "name" and
+	"data" keys (items that emit the data on the third outlet when
+	selected). The menu contents are saved with the patcher.
 */
 
-#include "ext.h"
-#include "ext_obex.h"
-#include "ext_dictionary.h"
-#include "ext_dictobj.h"
-#include "jpatcher_api.h"
-#include "jpatcher_syms.h"
-#include "jgraphics.h"
-#include "ext_boxstyle.h"
-#include "common/commonsyms.c"
+#include <map>
 
-#include "jpatcher_syms.h"
+#include "c74_min.h"
 
-static t_symbol *ps_pmenu_dict;
-static t_symbol *ps_pmenu_name;
-static t_symbol *ps_pmenu_contents;
-static t_symbol *ps_pmenu_data;
+namespace max = c74::max; // the Max C API, which has no min wrappers (popup menu, dictionaries)
+
+using namespace c74::min;
+using namespace c74::min::ui;
+
+// Class discussion marker for the reference page generator (see the
+// MIN_DISCUSSION member in the class below).
+#ifndef MIN_DISCUSSION
+	#define MIN_DISCUSSION static constexpr const char* class_discussion
+#endif
+
+// Box-save hook (defined after the class): Max calls "jsave" on a UI
+// object with the box's save dictionary when the patcher is saved.
+// Forward-declared here because the maxclass_setup handler in the
+// class registers it.
+static void pmenu_jsave(max::t_object* x, max::t_dictionary* d);
+
+class pmenu : public object<pmenu>, public ui_operator<80, 20> {
+private:
+	// --- state ---------------------------------------------------------
+	// Everything a setter touches is declared (and initialized) before
+	// the attributes: min runs each attribute's default through its
+	// setter at member-construction time, before the constructor body.
+
+	max::t_jpopupmenu* m_menu { nullptr };
+	max::t_dictionary* m_dict { nullptr };   // our own clone of the menu contents
+	long               m_next_id { 1 };
+
+	struct item_info {
+		string             name;             // displayed menu item text
+		max::t_dictionary* data { nullptr }; // the item's dict (owned by m_dict)
+	};
+	std::map<long, item_info> m_items;        // menu id -> info
+
+	string m_display_text { " " };            // text drawn in the box
+
+	// Re-entry guard for the "value" attribute's setter: min's
+	// attribute::set() ALWAYS runs the setter function (the notify flag
+	// only chooses whether Max's object_attr_setvalueof or the helper
+	// calls it), so a setter that feeds back into its own attribute
+	// through set() recurses forever -- assign() syncs m_value at its
+	// end, and the value setter calls assign(). The guard breaks the
+	// loop (the min.textslider m_bang_on_change pattern).
+	bool m_in_value_setter { false };
+
+	// --- constants -----------------------------------------------------
+
+	static const symbol k_name()       { return symbol("name"); }
+	static const symbol k_contents()   { return symbol("contents"); }
+	static const symbol k_data()       { return symbol("data"); }
+	static const symbol k_pmenu_dict() { return symbol("pmenu_dict"); }
+
+	static max::t_jrgba jrgba(const ui::color& c) {
+		return max::t_jrgba { c.red(), c.green(), c.blue(), c.alpha() };
+	}
+
+	// --- helpers -------------------------------------------------------
+
+	// Drop all parsed item records. The data dicts are owned by m_dict's
+	// atom arrays, so this must be called before m_dict is cleared or
+	// freed (the stored pointers are read back into the menu's clones).
+	void clear_items() {
+		m_items.clear();
+	}
+
+	// Set the box's display text from the current dictionary's "name" key.
+	void set_title_from_dict() {
+		if (!m_dict || !max::dictionary_hasentry(m_dict, k_name()))
+			return;
+
+		const char* title { "" };
+		max::dictionary_getstring(m_dict, k_name(), &title);
+		m_display_text = title ? title : "";
+	}
+
+	// Colors and font of the popup menu (from our attributes).
+	void apply_menu_appearance(max::t_jpopupmenu* menu) {
+		const symbol fontname = m_fontname;
+		const double fontsize = m_fontsize;
+
+		max::jpopupmenu_setcolors(menu,
+			jrgba(m_textcolor), jrgba(m_bgfillcolor),
+			jrgba(m_highlightedtext), jrgba(m_highlightedbgcolor));
+
+		auto* font = max::jfont_create(fontname.c_str(),
+			max::JGRAPHICS_FONT_SLANT_NORMAL, max::JGRAPHICS_FONT_WEIGHT_NORMAL,
+			fontsize);
+		max::jpopupmenu_setfont(menu, font);
+		max::jfont_destroy(font);
+	}
+
+	// Add a leaf item to a menu, recording it under the next sequential id.
+	void add_item(max::t_jpopupmenu* menu, const char* name, max::t_dictionary* data) {
+		const long id = m_next_id++;
+		max::jpopupmenu_additem(menu, static_cast<int>(id), name, nullptr, 0, 0, nullptr);
+		m_items[id] = item_info { string{ name }, data };
+	}
+
+	// One entry of a "contents" array that is a dictionary: either a
+	// submenu (name + contents) or a data item (name + data).
+	void parse_entry(max::t_dictionary* d, max::t_jpopupmenu* menu) {
+		const bool has_name = max::dictionary_hasentry(d, k_name()) != 0;
+
+		if (has_name && max::dictionary_hasentry(d, k_contents())) {
+			// a submenu: contents must be an array
+			if (!max::dictionary_entryisatomarray(d, k_contents()))
+				return;
+
+			auto*       submenu = max::jpopupmenu_create();
+			const char* title { "" };
+			max::dictionary_getstring(d, k_name(), &title);
+
+			parse_contents(d, submenu);
+			apply_menu_appearance(submenu);
+
+			// jpopupmenu_addsubmenu copies the submenu contents, so the
+			// temporary can be destroyed immediately afterwards.
+			max::jpopupmenu_addsubmenu(menu, title, submenu, 0);
+			max::jpopupmenu_destroy(submenu);
+		}
+		else if (has_name && max::dictionary_hasentry(d, k_data())) {
+			// a data item: the name must be a plain symbol
+			if (max::dictionary_entryisdictionary(d, k_name())
+				|| max::dictionary_entryisatomarray(d, k_name()))
+				return;
+
+			max::t_symbol* name_sym { nullptr };
+			max::dictionary_getsym(d, k_name(), &name_sym);
+			if (!name_sym)
+				return;
+
+			add_item(menu, name_sym->s_name, d);
+		}
+	}
+
+	// Walk a "contents" array of a dictionary with "name" and "contents" keys.
+	// NB: the array is walked through its raw atomarray (atomarray_getindex)
+	// and NOT through dictionary_getatoms(): the latter converts boxed string
+	// objects to plain symbols, and then atomisstring() no longer matches --
+	// every bare-string menu entry silently vanished, and a menu whose
+	// leaves are all strings (the help patch's "Examples": submenus of
+	// file names) parsed to zero items. The original object walked the
+	// raw atomarray (atomarray_funall) for exactly this reason.
+	void parse_contents(max::t_dictionary* d, max::t_jpopupmenu* menu) {
+		max::t_object* ap { nullptr };
+
+		if (max::dictionary_getatomarray(d, k_contents(), &ap) || !ap)
+			return;
+
+		auto*      aa = reinterpret_cast<max::t_atomarray*>(ap);
+		const long ac = static_cast<long>(max::atomarray_getsize(aa));
+
+		for (long i = 0; i < ac; ++i) {
+			max::t_atom a;
+			if (max::atomarray_getindex(aa, i, &a))
+				continue;
+
+			if (max::atomisdictionary(&a)) {
+				parse_entry(static_cast<max::t_dictionary*>(max::atom_getobj(&a)), menu);
+			}
+			else if (max::atomisstring(&a)) {
+				auto* s = static_cast<max::t_string*>(max::atom_getobj(&a));
+				add_item(menu, max::string_getptr(s), nullptr);
+			}
+		}
+	}
+
+	// Rebuild the popup menu from our cloned dictionary.
+	void rebuild_menu() {
+		if (!m_menu || !m_dict)
+			return;
+		if (!max::dictionary_hasentry(m_dict, k_name())
+			|| !max::dictionary_hasentry(m_dict, k_contents()))
+			return;
+		if (!max::dictionary_entryisatomarray(m_dict, k_contents()))
+			return;
+
+		max::jpopupmenu_clear(m_menu);
+		clear_items();
+		m_next_id = 1;
+
+		parse_contents(m_dict, m_menu);
+		redraw();
+	}
+
+	// Send the "data" atoms of an item's dict out the third outlet.
+	// Dictionaries are emitted in the registered-name form ("dictionary"
+	// followed by the name) so that patcher-level dict objects parse them.
+	void emit_data(max::t_dictionary* data) {
+		long         ac { 0 };
+		max::t_atom* av { nullptr };
+
+		const auto err = max::dictionary_copyatoms(data, k_data(), &ac, &av);
+		if (err || !ac || !av) {
+			if (av)
+				max::sysmem_freeptr(av);
+			return;
+		}
+
+		atoms as;
+		for (long i = 0; i < ac; ++i) {
+			max::t_atom* a = av + i;
+
+			if (max::atomisdictionary(a)) {
+				auto* d    = static_cast<max::t_dictionary*>(max::atom_getobj(a));
+				auto* name = max::dictobj_namefromptr(d);
+				if (!name) {
+					max::t_symbol* s { nullptr };
+					max::dictobj_register(d, &s);
+					name = s;
+				}
+				if (name) {
+					as.push_back(symbol("dictionary"));
+					as.push_back(symbol(name));
+				}
+			}
+			else if (max::atomisstring(a)) {
+				auto* s = static_cast<max::t_string*>(max::atom_getobj(a));
+				as.push_back(symbol(max::string_getptr(s)));
+			}
+			else if (a->a_type == max::A_LONG) {
+				as.push_back(max::atom_getlong(a));
+			}
+			else if (a->a_type == max::A_FLOAT) {
+				as.push_back(max::atom_getfloat(a));
+			}
+			else if (a->a_type == max::A_SYM) {
+				as.push_back(max::atom_getsym(a));
+			}
+		}
+		max::sysmem_freeptr(av);
+
+		if (as.empty())
+			return;
+
+		if (as.size() == 1 && as[0].a_type == max::A_LONG)
+			m_data_outlet.send(static_cast<long>(as[0]));
+		else if (as.size() == 1 && as[0].a_type == max::A_FLOAT)
+			m_data_outlet.send(static_cast<double>(as[0]));
+		else
+			m_data_outlet.send(as);
+	}
+
+	// Select an item: update the display text, fire the outlets and sync
+	// the value attribute. Outputs always fire; the notify flag only
+	// controls the modified notification to the Max environment.
+	void assign(long item, bool notify) {
+		auto it = m_items.find(item);
+		if (it == m_items.end())
+			return;
+
+		m_display_text = it->second.name;
+
+		if (it->second.data)
+			emit_data(it->second.data);
+
+		m_id_outlet.send(item);
+
+		const symbol name = it->second.name;
+		const symbol prefix = m_prefix;
+		if (prefix.empty())
+			m_item_outlet.send(atoms { name });            // item name as the message
+		else
+			m_item_outlet.send(atoms { prefix, name });    // prefix <item>
+
+		// sync the attribute without re-running the setter; only when the
+		// stored value actually changes, so loading a patch does not fire
+		// a modified notification that would dirty the patcher
+		if (long(m_value) != item)
+			m_value.set(atoms { item }, false);
+
+		if (notify)
+			max::object_notify(maxobj(), symbol("modified"), nullptr);
+
+		redraw();
+	}
+
+public:
+	MIN_DESCRIPTION { "A pop-up menu with hierarchical listings and per-item data, driven by a dictionary." };
+	MIN_TAGS		{ "ui, menu, dictionary" };
+	MIN_AUTHOR		{ "Todd Ingalls" };
+	MIN_RELATED		{ "umenu, dict, jit.cellblock" };
+
+	// Class discussion for the generated reference page (consumed by the
+	// pmenu_docgen tool). MIN_DISCUSSION never feeds the refpage digest
+	// so long text is safe here -- but no raw angle brackets: they would
+	// be embedded verbatim in the refpage XML as mismatched tags.
+	MIN_DISCUSSION {
+		"The pmenu object clones the dictionaries it receives and will not "
+		"update based on later changes to the original dictionary."
+		" The dictionary must contain a name key holding a string and a "
+		"contents key holding an array."
+		" Array entries may be strings, which become menu items, or "
+		"dictionaries with a name key and a contents key, which become "
+		"submenus, or dictionaries with a name key and a data key, whose "
+		"data values are output on the third outlet when the item is "
+		"selected."
+		" Menu contents are saved with the patcher, so menus survive "
+		"saving, loading and copy-paste."
+		" Sending an int selects an item by index, and the value attribute "
+		"is the object's value for the pattr, preset and parameter systems."
+	};
+
+	inlet<>  m_input		 { this, "(symbol) dictionary name; (int) item to select; clear" };
+	outlet<> m_item_outlet	 { this, "(symbol) selected item" };
+	outlet<> m_id_outlet	 { this, "(int) selected item index" };
+	outlet<> m_data_outlet	 { this, "(anything) data associated with the selected item" };
+
+	pmenu(const atoms& args = {})
+	: ui_operator::ui_operator { this, args }
+	{
+		m_menu = max::jpopupmenu_create();
+		m_dict = max::dictionary_new();
+
+		// For a box loaded from a patcher the min wrapper passes the box
+		// dictionary (CLASS_FLAG_NEWDICTIONARY) as the first constructor
+		// argument. The menu contents we appended under "pmenu_dict" in
+		// the jsave hook are restored from it, so menus survive
+		// saving, loading, and copy-paste.
+		for (const auto& arg : args) {
+			auto* a = const_cast<max::t_atom*>(static_cast<const max::t_atom*>(&arg));
+			if (!max::atomisdictionary(a))
+				continue;
+
+			auto*         box_dict = static_cast<max::t_dictionary*>(max::atom_getobj(a));
+			max::t_object* saved { nullptr };
+
+			if (box_dict && !max::dictionary_getdictionary(box_dict, k_pmenu_dict(), &saved) && saved) {
+				max::dictionary_clone_to_existing(reinterpret_cast<max::t_dictionary*>(saved), m_dict);
+				set_title_from_dict();
+				rebuild_menu();
+			}
+			break; // only the first dictionary argument is the box dictionary
+		}
+	}
+
+	~pmenu() {
+		clear_items();
+		if (m_menu)
+			max::jpopupmenu_destroy(m_menu);
+		if (m_dict)
+			max::object_free(m_dict);
+	}
 
 
+	// --- messages ------------------------------------------------------
+
+	message<> m_dictionary { this, "dictionary",
+		"the name of a registered dictionary to build the menu from",
+		MIN_FUNCTION {
+			if (args.empty()) {
+				cerr << "no dictionary given" << endl;
+				return {};
+			}
+
+			// The dictionary arrives in EITHER form (the same dual convention
+			// documented for mlmat.modal~'s dict intake): a registered NAME
+			// symbol (from patcher-level dict objects), or the dictionary
+			// itself as an atom (from senders that pass embedded/anonymous
+			// dictionaries). The atom is held by the sender for the duration
+			// of the call, so it can be cloned directly without retaining.
+			max::t_dictionary* src { nullptr };
+			bool               by_name { false };
+
+			auto* a0 = const_cast<max::t_atom*>(static_cast<const max::t_atom*>(&args[0]));
+			if (max::atomisdictionary(a0)) {
+				src = static_cast<max::t_dictionary*>(max::atom_getobj(a0));
+			}
+			else {
+				const symbol dict_name { args[0] };
+				src = max::dictobj_findregistered_retain(dict_name);
+				by_name = true;
+				if (!src) {
+					cerr << "no dictionary named " << dict_name << endl;
+					return {};
+				}
+			}
+
+			if (!max::dictionary_hasentry(src, k_name()) || !max::dictionary_hasentry(src, k_contents())) {
+				cerr << "dictionary does not contain both name and contents keys" << endl;
+				if (by_name)
+					max::dictobj_release(src);
+				return {};
+			}
+
+			clear_items();
+			max::dictionary_clear(m_dict);
+			max::dictionary_clone_to_existing(src, m_dict);
+			if (by_name)
+				max::dictobj_release(src);
+
+			set_title_from_dict();
+			rebuild_menu();
+			return {};
+		}
+	};
+
+	message<> m_int { this, "int",
+		"select the menu item with the given index",
+		MIN_FUNCTION {
+			const long item { args[0] };
+			if (item > 0)
+				assign(item, true);
+			return {};
+		}
+	};
+
+	message<> m_clear { this, "clear",
+		"remove all menu items",
+		MIN_FUNCTION {
+			if (m_menu)
+				max::jpopupmenu_clear(m_menu);
+			clear_items();
+			redraw();
+			return {};
+		}
+	};
+
+	message<> m_mousedown { this, "mousedown",
+		MIN_FUNCTION {
+			event e { args };
+
+			rebuild_menu(); // fresh menu from the current dictionary on every popup
+			apply_menu_appearance(m_menu);
+
+			const int selected = max::jpopupmenu_popup_nearbox(m_menu, maxobj(),
+				e.target().view(), static_cast<int>(long(m_value)));
+			if (selected > 0)
+				assign(selected, true);
+			return {};
+		}
+	};
+
+	message<> m_paint { this, "paint",
+		MIN_FUNCTION {
+			target t { args };
+			const double font_size { m_fontsize }; // NB: not named 'fontsize' (shadows the ui::fontsize property)
+
+			rect<fill> { // background
+				t,
+				color { m_bgfillcolor }
+			};
+
+			text { // current item text
+				t,
+				color { m_textcolor },
+				position { 4.0, (t.height() + font_size * 0.5) * 0.5 },
+				fontface { m_fontname },
+				fontsize { m_fontsize },
+				content { m_display_text }
+			};
+			return {};
+		}
+	};
+
+	// Append the menu contents to the box's save dictionary under
+	// "pmenu_dict". Called by Max through the classic "jsave" box-save
+	// hook (registered in the maxclass_setup handler below) when the
+	// patcher is saved.
+	//
+	// NB: min's "savestate" message (appendtodictionary) is NOT usable
+	// here: for jbox objects its output REPLACES the box's serialized
+	// state instead of merging into it -- every pmenu box in a saved
+	// patcher degenerated to {"pmenu_dict": ...} (no maxclass, no rect),
+	// the boxes vanished on reload, and Max's documentation database
+	// harvester (maxdb_harvest_json_subpatchers) crashed walking the
+	// gutted entries. The original object used "jsave" for years; this
+	// is the same mechanism, registered on the min class via
+	// maxclass_setup because min has no message<> binding for it.
+	void save_state_to(max::t_dictionary* d) {
+		if (m_dict && d) {
+			auto* copy = max::dictionary_new();
+			max::dictionary_clone_to_existing(m_dict, copy);
+			max::dictionary_appenddictionary(d, k_pmenu_dict(), reinterpret_cast<max::t_object*>(copy));
+		}
+	}
+
+	// The two highlight colors are not in min's style-mapped name list, so
+	// map them by hand to the same style roles the original object used;
+	// and register the classic "jsave" box-save hook (see save_state_to).
+	message<> m_maxclass_setup { this, "maxclass_setup",
+		MIN_FUNCTION {
+			auto* c = static_cast<max::t_class*>(static_cast<void*>(args[0]));
+			max::class_attr_stylemap(c, "highlightedbgcolor", "selectioncolor");
+			max::class_attr_stylemap(c, "highlightedtext", "elementcolor");
+			max::class_addmethod(c, reinterpret_cast<max::method>(&pmenu_jsave), "jsave", max::A_CANT, 0);
+			return {};
+		}
+	};
 
 
-/**********************************************************************/
-// Data Structures
-typedef struct _pmenu {
-t_jbox                j_box;
-void*               item_outlet;
-void*               id_outlet;
-void*               data_outlet;
+	// --- attributes ----------------------------------------------------
+
+	// An attribute named "value" is treated as a special property of the
+	// object: Max's preset, pattr and parameter systems save and recall
+	// the object state through it (getvalueof/setvalueof/preset are wired
+	// automatically by the min wrapper).
+	attribute<int> m_value { this, "value", 1,
+		setter {
+			MIN_FUNCTION {
+				if (!args.empty() && !m_in_value_setter) {
+					const long item { args[0] };
+					if (item > 0) {
+						m_in_value_setter = true;
+						assign(item, false);
+						m_in_value_setter = false;
+					}
+				}
+				return args;
+			}
+		},
+		title { "Value" },
+		description { "Currently selected item." }
+	};
+
+	attribute<symbol> m_prefix { this, "prefix", symbol { "" },
+		title { "Prefix" },
+		description { "Optional symbol prepended to the selected item, sent as a message with the item as its argument." }
+	};
+
+	attribute<color> m_bgfillcolor { this, "bgfillcolor", color { 0.4, 0.4, 0.4, 1.0 },
+		title { "Background Color" },
+		description { "The background color of the menu." }
+	};
+
+	attribute<color> m_textcolor { this, "textcolor", color { 1.0, 1.0, 1.0, 1.0 },
+		title { "Text Color" },
+		description { "The text color of the menu." }
+	};
+
+	attribute<color> m_highlightedbgcolor { this, "highlightedbgcolor",
+		color { 0.3764705882, 0.3843137255, 0.4, 1.0 },
+		title { "Highlighted Background Color" },
+		description { "The background color of the selected menu item." }
+	};
+
+	attribute<color> m_highlightedtext { this, "highlightedtext", color { 1.0, 1.0, 1.0, 1.0 },
+		title { "Highlighted Text Color" },
+		description { "The text color of the selected menu item." }
+	};
+
+	attribute<symbol> m_fontname { this, "fontname", symbol { "lato-light" },
+		title { "Font Name" },
+		description { "The font used for the menu and the box text." }
+	};
+
+	attribute<number> m_fontsize { this, "fontsize", 13.0,
+		title { "Font Size" },
+		description { "The size of the font used for the menu and the box text." }
+	};
+};
 
 
-t_jrgba                textcolor;
-t_jrgba                bgcolor;
-t_jrgba             highlightedtextcolor;
-t_jrgba             highlightedbgcolor;
-
-t_dictionary*       dict;
-t_jpopupmenu*       menu;
-t_hashtab*          item_hashtab;
-t_hashtab*          data_hashtab;
-
-
-int                 id;
-long                current_item;
-
-t_symbol*           prefix;
-
-
-} t_pmenu;
-
-
-typedef struct _menu_info {
-t_pmenu *object;
-t_symbol*   dict_name;
-t_jpopupmenu*   menu;
-
-} t_menu_info;
-
-/**********************************************************************/
-// Prototypes
-
-t_pmenu *pmenu_new(t_symbol *s, short argc, t_atom *argv);
-void pmenu_free(t_pmenu *x);
-void pmenu_paint(t_pmenu *x, t_object *view);
-void pmenu_mousedown(t_pmenu *x,t_object *patcherview, t_pt pt, long modifiers);
-void pmenu_assist(t_pmenu *x, void *b, long m, long a, char *s);
-void pmenu_dictionary(t_pmenu *x, t_symbol *s);
-
-void pmenu_attomarray_traverse(t_atom *a, void *x);
-void pmenu_dictionary_parse(t_pmenu *x, t_symbol *s, t_jpopupmenu *menu);
-t_max_err pmenu_notify(t_pmenu *x, t_symbol *s, t_symbol *msg, void *sender, void *data);
-void pmenu_jsave(t_pmenu *x, t_dictionary *d);
-void pmenu_int(t_pmenu *x, long n);
-void pmenu_clear(t_pmenu *x);
-void pmenu_open_dictionary(t_pmenu *x, t_symbol *s);
-t_max_err pmenu_setvalueof(t_pmenu *x, long ac, t_atom *av);
-t_max_err pmenu_getvalueof(t_pmenu *x, long *ac, t_atom **av);
-void pmenu_preset(t_pmenu *x);
-void pmenu_assign(t_pmenu *x, long item, long notify);
-t_max_err pmenu_setattr_prefix(t_pmenu *x, void *attr, long ac, t_atom *av);
-void pmenu_rebuild_menu(t_pmenu *x);
-
-void pmenu_symbols_init();
-
-void pmenu_symbols_init()
+// The classic box-save hook, registered on the class in the
+// maxclass_setup handler: Max passes the box's save dictionary (already
+// containing the standard entries and attributes) and the object
+// appends its custom state -- the exact mechanism the original
+// Max-SDK object used, which merges correctly into the saved box.
+static void pmenu_jsave(max::t_object* x, max::t_dictionary* d)
 {
-ps_pmenu_dict = gensym("pmenu_dict");
-ps_pmenu_name = gensym("name");
-ps_pmenu_contents = gensym("contents");
-ps_pmenu_data = gensym("data");
-
+	auto* wrapper = c74::min::wrapper_find_self<pmenu>(x);
+	wrapper->m_min_object.save_state_to(d);
 }
 
 
-/**********************************************************************/
-// Globals and Statics
-
-static t_class *s_pmenu_class = NULL;
-
-
-/**********************************************************************/
-// Class Definition and Life Cycle
-
-void ext_main(void *r)
-{
-t_class *c;
-
-jpatcher_syms_init();
-common_symbols_init();
-pmenu_symbols_init();
-c = class_new("pmenu",(method)pmenu_new,(method)pmenu_free,sizeof(t_pmenu),(method)NULL,A_GIMME,0L);
-
-c->c_flags |= CLASS_FLAG_NEWDICTIONARY;
-jbox_initclass(c, JBOX_TEXTFIELD | JBOX_FONTATTR | JBOX_TEXTJUSTIFICATIONATTR);
-
-class_addmethod(c, (method)pmenu_paint,             "paint",        A_CANT, 0);
-class_addmethod(c, (method)pmenu_mousedown,         "mousedown",    A_CANT, 0);
-class_addmethod(c, (method)pmenu_dictionary,        "dictionary",     A_SYM, 0);
-class_addmethod(c, (method)pmenu_clear,             "clear",        A_CANT, 0);
-class_addmethod(c, (method)pmenu_assist,            "assist",        A_CANT, 0);
-class_addmethod(c, (method)pmenu_notify,            "notify",        A_CANT, 0);
-class_addmethod(c, (method)pmenu_int,               "int", A_LONG, 0);
-class_addmethod(c, (method)pmenu_jsave,             "jsave",        A_CANT, 0);
-class_addmethod(c, (method)pmenu_getvalueof,        "getvalueof", A_CANT, 0);
-class_addmethod(c, (method)pmenu_setvalueof,        "setvalueof", A_CANT, 0);
-class_addmethod(c, (method)pmenu_preset,            "preset", 0);
-
-//background color of selected menu item
-CLASS_ATTR_STYLE_RGBA_PREVIEW(c, "highlightedbgcolor", 0, t_pmenu, highlightedbgcolor, "Highlighted Background Color", "rect_fill");
-CLASS_ATTR_BASIC(c, "highlightedbgcolor", 0);
-CLASS_ATTR_CATEGORY(c,        "highlightedbgcolor", 0, "Color");
-CLASS_ATTR_DEFAULTNAME_SAVE_PAINT(c, "highlightedbgcolor", 0, ".3764705882 0.3843137255 .4 1.");
-class_attr_stylemap(c, "highlightedbgcolor", "selectioncolor");
-
-//text color of selected menu item
-CLASS_ATTR_STYLE_RGBA_PREVIEW(c, "highlightedtext", 0, t_pmenu, highlightedtextcolor, "Highlighted Text Color", "rect_fill");
-CLASS_ATTR_BASIC(c, "highlightedtext", 0);
-CLASS_ATTR_CATEGORY(c,        "highlightedtext", 0, "Color");
-CLASS_ATTR_DEFAULTNAME_SAVE_PAINT(c, "highlightedtext", 0, "1. 1. 1. 1.");
-class_attr_stylemap(c, "highlightedtext", "elementcolor");
-
-
-
-//background color of menu
-CLASS_ATTR_STYLE_RGBA_PREVIEW(c,"bgfillcolor",0,t_pmenu, bgcolor,"Background Color","rect_fill");
-CLASS_ATTR_BASIC(c, "bgfillcolor", 0);
-CLASS_ATTR_CATEGORY(c,        "bgfillcolor", 0, "Color");
-CLASS_ATTR_DEFAULTNAME_SAVE_PAINT(c, "bgfillcolor", 0, ".4 .4 .4 1.");
-class_attr_stylemap(c, "bgcolor", "bgcolor");
-
-//text color of menu
-CLASS_ATTR_RGBA(c, "textcolor", 0, t_pmenu, textcolor);
-CLASS_ATTR_DEFAULT_SAVE_PAINT(c, "textcolor", 0, "1. 1. 1. 1.");
-CLASS_ATTR_STYLE_LABEL(c, "textcolor", 0, "rgba", "Text Color");
-CLASS_ATTR_CATEGORY(c, "textcolor", 0, "Color");
-class_attr_stylemap(c, "textcolor", "textcolor_inverse");
-
-//default size
-CLASS_ATTR_DEFAULT(c,"patching_rect",0, "0. 0. 80. 20.");
-
-//prefix to be prepended to menu item
-CLASS_ATTR_SYM(c, "prefix", 0, t_pmenu, prefix);
-CLASS_ATTR_ACCESSORS(c, "prefix", (method)NULL, (method)pmenu_setattr_prefix);
-CLASS_ATTR_BASIC(c, "prefix", 0);
-CLASS_ATTR_CATEGORY(c, "prefix", 0, "Value");
-CLASS_ATTR_LABEL(c, "prefix", 0, "Prefix");
-CLASS_ATTR_SAVE(c, "prefix", 0);
-
-class_register(CLASS_BOX, c);
-s_pmenu_class = c;
-}
-
-
-
-t_pmenu *pmenu_new(t_symbol *name, short argc, t_atom *argv)
-{
-t_pmenu *x;
-t_dictionary *d = NULL;
-
-if (!(d = object_dictionaryarg(argc,argv)))
-    return NULL;
-
-x = (t_pmenu *)object_alloc(s_pmenu_class);
-if (x) {
-    long        flags;
-    t_object    *textfield;
-
-    flags = JBOX_DRAWFIRSTIN | JBOX_NODRAWBOX | JBOX_DRAWINLAST | JBOX_DRAWBACKGROUND | JBOX_GROWY | JBOX_TEXTFIELD;
-
-    jbox_new(&x->j_box, flags, argc, argv);
-    x->j_box.b_firstin = (t_object *) x;
-    
-    x->data_outlet = outlet_new(x, NULL);
-    x->id_outlet = outlet_new(x, NULL);
-    x->item_outlet = outlet_new(x, NULL);
-    
-    x->menu = jpopupmenu_create();
-    textfield = jbox_get_textfield((t_object *) x);
-    x->prefix = _sym_nothing;
-    
-    x->current_item = 1;
-    
-    
-    if (textfield) {
-        textfield_set_editonclick(textfield, 0);
-        textfield_set_textcolor(textfield, &x->textcolor );
-        textfield_set_bgcolor(textfield,&x->bgcolor);
-        char *buff = " ";
-        object_method(jbox_get_textfield((t_object *)x), _sym_settext, buff);
-        
-        textfield_set_useellipsis(jbox_get_textfield((t_object *)x),JGRAPHICS_TEXTLAYOUT_USEELLIPSIS);
-        textfield_set_wordwrap(jbox_get_textfield((t_object *)x),JGRAPHICS_TEXTLAYOUT_NOWRAP );
-        
-    } //what should happen if there is no textfield?
-
-    jbox_processlegacydefaults((t_jbox *)x, d, 0);
-
-
-    x->item_hashtab = (t_hashtab *)hashtab_new(0);
-    x->data_hashtab = (t_hashtab *)hashtab_new(0);
-    x->dict = dictionary_new();
-    
-    t_object *s = NULL;
-    
-    
-    attr_dictionary_process(x, d);
-
-    dictionary_getdictionary(d, ps_pmenu_dict, &s);
-
-    if (s) {
-        dictionary_clone_to_existing((t_dictionary*)s, x->dict);//x->dict shadows  current dictionary
-        
-        t_symbol *dict_name;
-        dict_name = dictobj_namefromptr((t_dictionary*)s);
-        if (!dict_name)
-            dictobj_register(x->dict, &dict_name);
-        pmenu_open_dictionary(x, dict_name);
-    }
-    
-    jbox_ready((t_jbox *)x);
-    
-}
-return x;
-}
-
-
-//set the prefix attribute.
-t_max_err pmenu_setattr_prefix(t_pmenu *x, void *attr, long ac, t_atom *av)
-{
-if (ac && av) {
-    x->prefix = atom_getsym(av);
-} else {
-    
-    x->prefix = NULL;
-}
-return MAX_ERR_NONE;
-}
-
-
-void pmenu_free(t_pmenu *x)
-{
-jpopupmenu_destroy(x->menu);
-hashtab_clear(x->item_hashtab);
-hashtab_clear(x->data_hashtab);
-jbox_free((t_jbox *)x);
-object_free(x->dict);
-}
-
-void pmenu_clear(t_pmenu *x) {
-jpopupmenu_clear(x->menu);
-hashtab_clear(x->item_hashtab);
-hashtab_clear(x->data_hashtab);
-jbox_redraw((t_jbox *)x);
-}
-
-
-//walk through an atom array from a dict
-void pmenu_attomarray_traverse(t_atom *a, void *obj)
-{
-
-t_pmenu *x = ((t_menu_info*)obj)->object;
-t_jpopupmenu *m = ((t_menu_info*)obj)->menu;
-
-//if the atom is a dictionary, parse it
-if(atomisdictionary (a)) {
-    t_dictionary *dict = (t_dictionary*)atom_getobj(a);
-    t_symbol *dict_name;
-    dict_name = dictobj_namefromptr((t_dictionary*)dict);
-    if (!dict_name) {
-        dictobj_register(dict, &dict_name);
-    }
-    
-    pmenu_dictionary_parse(x, dict_name, m);
-    //if atom is string, add it to the popup.
-} else if(atomisstring(a)) {
-    hashtab_store(x->item_hashtab, (t_symbol*)(long)x->id, (t_object*)atom_getobj(a));
-    jpopupmenu_additem(m, x->id++, string_getptr((t_string *)atom_getobj(a)), NULL, 0, 0, NULL);
-} //are numbers needed?
-}
-
-
-
-void pmenu_dictionary_parse(t_pmenu *x, t_symbol *s, t_jpopupmenu *menu)
-{
-
-t_dictionary *dict =  dictobj_findregistered_clone(s);
-
-//check if dictionary has name and content keys
-if(dictionary_hasentry(dict, ps_pmenu_name) && dictionary_hasentry(dict, ps_pmenu_contents)){
-   //check if contents is atomarray. if not, ignore.
-    if(dictionary_entryisatomarray(dict, ps_pmenu_contents)) {
-        t_menu_info o;
-        o.object = x;
-        o.menu = jpopupmenu_create();
-        o.dict_name = s;//don't need this now
-        
-        
-        //get name value
-        const char *p;
-        dictionary_getstring(dict, ps_pmenu_name, &p);
-
-        //get the atomarray in contents value
-        t_object *ap;
-        dictionary_getatomarray((t_dictionary*)dict, ps_pmenu_contents, &ap);
-        
-        atomarray_funall((t_atomarray*)ap,(method)pmenu_attomarray_traverse, (void*)&o);
-        
-        jpopupmenu_setcolors(o.menu, x->textcolor,x->bgcolor,x->highlightedtextcolor,x->highlightedbgcolor);
-        t_jfont *font = jfont_create(jbox_get_fontname((t_object *)x)->s_name,
-                                    (t_jgraphics_font_slant)jbox_get_font_slant((t_object *)x),
-                                     (t_jgraphics_font_weight)jbox_get_font_weight((t_object *)x),
-                                     jbox_get_fontsize((t_object *)x));
-
-        jpopupmenu_setfont(o.menu, font );
-        jfont_destroy(font);
-        jpopupmenu_addsubmenu(menu, p, o.menu, 0);
-    }
-    
-//check if dictionary has name and data keys, if not ignore
-} else if(dictionary_hasentry(dict, ps_pmenu_name) && dictionary_hasentry(dict, ps_pmenu_data)) {
-    //make sure name entry is not a dictionary or a atom array
-    if(!dictionary_entryisdictionary(dict, ps_pmenu_name) || !dictionary_entryisatomarray(dict, ps_pmenu_name)) {
-        t_symbol *a;
-        //get sym at name
-        dictionary_getsym(dict, ps_pmenu_name, &a);
-        hashtab_store(x->item_hashtab, (t_symbol*)(long)x->id, (t_object*)(string_new(a->s_name)));
-        hashtab_store(x->data_hashtab, (t_symbol*)(long)x->id, (t_object*)dict);
-
-        jpopupmenu_additem(menu, x->id++, a->s_name, NULL, 0, 0, NULL);
-    }
-}
-
-}
-
-
-//for loading dictionary saved with patcher.
-
-
-//making the actual menu is unecesary in this method because it will be re-made when
-//pmenu is clicked. doing it at this stage just to see if it catches any problems
-// before attempting to display. maybe the parsing of the dict and making the menu
-// should be separated but doen't seem to cause issue.
-void pmenu_open_dictionary(t_pmenu *x, t_symbol *s)
-{
-t_dictionary *dict =  dictobj_findregistered_clone(s);
-//check that top level of incoming dictionary has name and contents keys
-if(!dictionary_hasentry(dict, ps_pmenu_name) || !dictionary_hasentry(dict, ps_pmenu_contents)) {
-    object_error((t_object*)x, "dictionary does not contain both name and contents keys");
-    
-} else {
-    //top level of dict needs to have name and contents keys
-    //if there is a contents key it must store and array
-    if(dictionary_hasentry(x->dict, ps_pmenu_name) && dictionary_hasentry(x->dict, ps_pmenu_contents)) {
-        const char *title;
-        dictionary_getstring(x->dict, ps_pmenu_name, &title);
-        object_method(jbox_get_textfield((t_object *)x), _sym_settext, title);
-        
-        if(dictionary_entryisatomarray(dict, ps_pmenu_contents)) {
-            jpopupmenu_clear(x->menu);
-            hashtab_clear(x->item_hashtab);
-            hashtab_clear(x->data_hashtab);
-            
-            t_symbol *dict_name;
-            dict_name = dictobj_namefromptr((t_dictionary*)dict);
-            if (!dict_name)
-                dictobj_register(dict, &dict_name);
-            x->id = 1;
-
-            t_menu_info o;
-            o.object = x;
-            o.dict_name = dict_name;
-            o.menu = x->menu;
-            const char *p;
-            dictionary_getstring(x->dict, ps_pmenu_name, &p);
-            
-            t_object *ap;
-            dictionary_getatomarray((t_dictionary*)x->dict, ps_pmenu_contents, &ap);
-            
-            atomarray_funall((t_atomarray*)ap,(method)pmenu_attomarray_traverse, (void*)&o);
-            
-            jbox_redraw((t_jbox *)x);
-        }
-        
-    }
-}
-}
-
-//for dealing with dictionary sent to inlet.
-
-//making the actual menu is unecesary in this method because it will be re-made when
-//pmenu is clicked. doing it at this stage just to see if it catches any problems
-// before attempting to display. maybe the parsing of th
-
-void pmenu_dictionary(t_pmenu *x, t_symbol *s)
-{
-
-//clone the incoming dictionary
-t_dictionary *d =  dictobj_findregistered_clone(s);
-
-//check that toplevel dictionary has name and contents key
-if(!dictionary_hasentry(d, ps_pmenu_name) || !dictionary_hasentry(d, ps_pmenu_contents)) {
-    //create error if dictionary does not have name and contents keys
-    //
-    object_error((t_object*)x, "dictionary %s does not contain both name and contents keys", s->s_name);
-    
-} else {
-    
-    dictionary_clear(x->dict);
-    //clone into x->dict so that orignal clone not owned by object dictionary
-    dictionary_clone_to_existing(d, x->dict);
-    
-    //top level of dict needs to have name and content keys
-    //if there is a content key it must store and array
-    if(dictionary_hasentry(x->dict, ps_pmenu_name) && dictionary_hasentry(x->dict, ps_pmenu_contents)) {
-        const char *title;
-        dictionary_getstring(x->dict, ps_pmenu_name, &title);
-        object_method(jbox_get_textfield((t_object *)x), _sym_settext, title);
-        //is contents key an attomarray
-        if(dictionary_entryisatomarray(x->dict, ps_pmenu_contents)) {
-            jpopupmenu_clear(x->menu);
-            hashtab_clear(x->item_hashtab);
-            hashtab_clear(x->data_hashtab);
-            x->id = 1; //
-            t_menu_info o;
-            o.object = x;
-            //o.dict = x->dict;
-            o.menu = x->menu;
-            const char *p;
-            dictionary_getstring(x->dict, ps_pmenu_name, &p);
-            
-            t_object *ap;
-            dictionary_getatomarray((t_dictionary*)x->dict, ps_pmenu_contents, &ap);
-            
-            atomarray_funall((t_atomarray*)ap,(method)pmenu_attomarray_traverse, (void*)&o);
-            
-            jbox_redraw((t_jbox *)x);
-        }
-    }
-}
-}
-
-
-
-void pmenu_rebuild_menu(t_pmenu *x)
-{
-
-if(dictionary_hasentry(x->dict, ps_pmenu_name) && dictionary_hasentry(x->dict, ps_pmenu_contents)) {
-    //is contents key an attomarray
-    if(dictionary_entryisatomarray(x->dict, ps_pmenu_contents)) {
-        jpopupmenu_clear(x->menu);
-        hashtab_clear(x->item_hashtab);
-        hashtab_clear(x->data_hashtab);
-        x->id = 1; //
-        t_menu_info o;
-        o.object = x;
-        //o.dict = x->dict;
-        o.menu = x->menu;
-        const char *p;
-        dictionary_getstring(x->dict, ps_pmenu_name, &p);
-        
-        t_object *ap;
-        dictionary_getatomarray((t_dictionary*)x->dict, ps_pmenu_contents, &ap);
-        
-        atomarray_funall((t_atomarray*)ap,(method)pmenu_attomarray_traverse, (void*)&o);
-        
-        jbox_redraw((t_jbox *)x);
-    }
-}
-
-}
-
-
-
-void pmenu_mousedown(t_pmenu *x,t_object *patcherview, t_pt pt, long modifiers)
-{
-t_rect rect;
-
-jbox_get_rect_for_view((t_object *)x, patcherview, &rect);
-
-
-if(x->dict) {
-    
-    jpopupmenu_clear(x->menu);
-    pmenu_rebuild_menu(x);
-
-}
-
-
-jpopupmenu_setcolors(x->menu, x->textcolor,x->bgcolor,x->highlightedtextcolor,x->highlightedbgcolor);
-
-
-t_jfont *font = jfont_create(jbox_get_fontname((t_object *)x)->s_name,
-                             (t_jgraphics_font_slant)jbox_get_font_slant((t_object *)x),
-                             (t_jgraphics_font_weight)jbox_get_font_weight((t_object *)x),
-                             jbox_get_fontsize((t_object *)x));
-
-
-jpopupmenu_setfont(x->menu, font );
-jfont_destroy(font);
-
-
-int item = jpopupmenu_popup_nearbox(x->menu, (t_object *)x, patcherview, (int)x->current_item);
-if(item > 0) {
-    pmenu_assign(x, item, true);
-}
-}
-
-void pmenu_paint(t_pmenu *x, t_object *view)
-{
-t_rect rect;
-t_jgraphics *g;
-
-g = (t_jgraphics *) patcherview_get_jgraphics(view);
-jbox_get_rect_for_view((t_object *)x, view, &rect);
-jgraphics_rectangle(g, 0., 0., rect.width, rect.height);
-jgraphics_set_source_jrgba(g, &x->bgcolor);
-jgraphics_fill(g);
-
-
-}
-
-
-void pmenu_assist(t_pmenu *x, void *b, long m, long a, char *s)
-{
-if (m==ASSIST_INLET) {
-    strcpy(s, "dictionary input");
-}
-else if (m==ASSIST_OUTLET) {
-    switch (a) {
-        case 0: strcpy(s, "selected item"); break;
-        case 1: strcpy(s, "index associated with item"); break;
-        case 2: strcpy(s, "data associated with item"); break;
-    }
-}
-}
-
-void pmenu_int(t_pmenu *x, long item) {
-
-if(item > 0 ) {
-    pmenu_assign(x, item, true);
-}
-
-}
-
-
-void pmenu_jsave(t_pmenu *x, t_dictionary *d) {
-
-t_dictionary* tmp = dictionary_new();
-dictionary_clone_to_existing(x->dict, tmp);
-dictionary_appenddictionary(d, ps_pmenu_dict, (t_object*)tmp);
-
-}
-
-
-t_max_err pmenu_setvalueof(t_pmenu *x, long ac, t_atom *av)
-{
-if (ac && av) {
-    if (av->a_type == A_LONG) {
-        pmenu_assign(x, (long)atom_getlong(av), false);
-    }
-}
-
-return MAX_ERR_NONE;
-}
-
-t_max_err pmenu_getvalueof(t_pmenu *x, long *ac, t_atom **av)
-{
-t_atom a;
-
-if (ac && av) {
-    if (*ac && *av) {
-        //memory passed in use it
-    } else {
-        *av = (t_atom *)getbytes(sizeof(t_atom));
-    }
-    *ac = 1;
-    atom_setlong(&a,(long)x->current_item);
-    **av = a;
-}
-return MAX_ERR_NONE;
-}
-
-
-void pmenu_assign(t_pmenu *x, long item, long notify)
-{
-if(item > 0) {
-    
-    if(x->dict) {
-        t_object *o;
-        
-        long result = hashtab_lookup(x->item_hashtab, (t_symbol*)(long)item, &o);
-        if(result == MAX_ERR_NONE) {
-            object_method(jbox_get_textfield((t_object *)x), _sym_settext, string_getptr((t_string *)o));
-            
-            t_object *od;
-                
-            result = hashtab_lookup(x->data_hashtab, (t_symbol*)(long)item, &od);
-            
-            if (result == MAX_ERR_NONE) {
-                
-                long       ac = 0;
-                t_atom     *av = NULL;
-                t_max_err  err;
-                err = dictionary_copyatoms((t_dictionary*)od, ps_pmenu_data, &ac, &av);
-                if (!err && ac && av) {
-                    dictobj_outlet_atoms(x->data_outlet,ac,av);
-                }
-                if (av)
-                    sysmem_freeptr(av);
-            }
-            
-            outlet_int(x->id_outlet, item);
-            t_atom av[1];
-            atom_setsym(av, gensym(string_getptr((t_string *)o)));
-            if(!x->prefix || (x->prefix == _sym_nothing)) {
-                outlet_anything(x->item_outlet, atom_getsym(av), 0, NULL );
-            } else {
-                outlet_anything(x->item_outlet, x->prefix, 1, av );
-                
-            }
-
-            x->current_item = item;
-            if (notify) {
-                object_notify(x, _sym_modified, NULL);
-            }
-           
-            jbox_redraw((t_jbox *)x);
-        }
-    }
-}
-}
-
-void pmenu_preset(t_pmenu *x)
-{
-preset_int((t_object*)x, x->current_item);
-}
-
-t_max_err pmenu_notify(t_pmenu *x, t_symbol *s, t_symbol *msg, void *sender, void *data) {
-
-
-return jbox_notify((t_jbox *)x, s, msg, sender, data);
-}
+MIN_EXTERNAL(pmenu);
