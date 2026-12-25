@@ -3,7 +3,11 @@ name: build (macos)
 # Tag pushes of the form v1.0.0 build a release: the version is taken
 # from the tag, stamped into package-info.json, and the zipped package
 # is attached to a GitHub release with the same name. Manual runs only
-# build and upload an artifact.
+# build and upload an artifact. After a release is published the
+# stamped version is also committed back to main, so the repo's
+# package-info.json (what local builds report) always matches the
+# latest release. Only this workflow syncs back -- the windows workflow
+# must not, or the two would race to push the same commit.
 
 on:
   push:
@@ -65,3 +69,27 @@ jobs:
         tag_name: ${{ github.ref_name }}
         files: pmenu_mac.zip
         token: ${{ secrets.GITHUB_TOKEN }}
+
+    # Keep the committed package-info.json in sync with the release: the
+    # zips already carry the stamped version (the step above); this makes
+    # the repo file -- what LOCAL builds report -- match too. The build
+    # steps above rearranged the working tree (the zip step moved the
+    # package folders), so check out a fresh copy of main first.
+    - name: sync stamped version back to main
+      if: startsWith(github.ref, 'refs/tags/')
+      run: |
+        git config user.name  "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git fetch origin main
+        git checkout -f origin/main
+        VERSION=${GITHUB_REF_NAME#v}
+        jq --arg v "$VERSION" '.version=$v' package-info.json > package-info.tmp
+        mv package-info.tmp package-info.json
+        if git diff --quiet; then
+          echo "package-info.json already at version $VERSION; nothing to sync"
+        else
+          git add package-info.json
+          git commit -m "set package-info.json version to ${GITHUB_REF_NAME} (release sync)"
+          git push origin HEAD:main \
+            || { git fetch origin main && git rebase origin/main && git push origin HEAD:main; }
+        fi
